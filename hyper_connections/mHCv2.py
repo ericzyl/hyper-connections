@@ -89,6 +89,7 @@ def get_expand_reduce_stream_functions(
     add_stream_embed = False,
     add_attn_pool_reduce_stream = False,
     dim = None,
+    channel_first = False,
     disable = False
 ):
     if disable:
@@ -98,14 +99,14 @@ def get_expand_reduce_stream_functions(
         assert exists(dim), '`dim` must be passed into get_init_and_expand_reduce_stream_functions for returning an expansion function with stream embeddings added'
 
     if add_stream_embed:
-        expand_fn = StreamEmbed(num_streams, dim, expand_to_streams = True)
+        expand_fn = StreamEmbed(num_streams, dim, channel_first = channel_first, expand_to_streams = True)
     else:
-        expand_fn = Reduce('... d -> ... s d', 'repeat', s = num_streams)
+        expand_fn = Reduce(pattern = 'b ... -> (b s) ...', reduction = 'repeat', s = num_streams)
 
     if add_attn_pool_reduce_stream:
-        reduce_fn = AttentionPoolReduceStream(dim)
+        reduce_fn = AttentionPoolReduceStream(num_streams, dim, channel_first = channel_first)
     else:
-        reduce_fn = Reduce('... s d -> ... d', 'sum')
+        reduce_fn = Reduce(pattern = '(b s) ... -> b ...', reduction = 'sum', s = num_streams)
 
     return expand_fn, reduce_fn
 
@@ -115,6 +116,7 @@ def get_init_and_expand_reduce_stream_functions(
     dim = None,
     add_stream_embed = False,
     add_attn_pool_reduce_stream = False,
+    channel_first = False,
     disable = None,
     sinkhorn_iters = 20,
     use_triton_sinkhorn = False,
@@ -124,13 +126,14 @@ def get_init_and_expand_reduce_stream_functions(
 
     hyper_conn_klass = ManifoldConstrainedHyperConnections if not disable else Residual
 
-    init_hyper_conn_fn = partial(hyper_conn_klass, num_streams, num_fracs = num_fracs, sinkhorn_iters = sinkhorn_iters, use_triton_sinkhorn = use_triton_sinkhorn, **kwargs)
+    init_hyper_conn_fn = partial(hyper_conn_klass, num_streams, num_fracs = num_fracs, channel_first = channel_first, sinkhorn_iters = sinkhorn_iters, use_triton_sinkhorn = use_triton_sinkhorn, **kwargs)
 
     expand_reduce_fns = get_expand_reduce_stream_functions(
         num_streams,
         add_stream_embed = add_stream_embed,
         add_attn_pool_reduce_stream = add_attn_pool_reduce_stream,
         dim = dim,
+        channel_first = channel_first,
         disable = disable
     )
 
@@ -229,6 +232,7 @@ class ManifoldConstrainedHyperConnections(Module):
         dim,
         branch: Module | None = None,
         layer_index = None,
+        channel_first = False,
         dropout = 0.,
         residual_transform: Module | None = None, # to support resnet blocks where dimension in not equal to dimension out - usually a residual conv
         add_branch_out_to_residual = True,  # will disable depth connections (weighted residual sum with beta) if set False
@@ -336,6 +340,10 @@ class ManifoldConstrainedHyperConnections(Module):
 
         self.dropout = nn.Dropout(dropout)
 
+        # channel first option
+
+        self.channel_first = channel_first
+
         # maybe residual transform
 
         self.residual_transform = default(residual_transform, nn.Identity())
@@ -366,9 +374,18 @@ class ManifoldConstrainedHyperConnections(Module):
 
         # width connection
 
+        # handle channel first
+
+        if self.channel_first:
+            residuals = rearrange(residuals, 'b d ... -> b ... d')
+
         # split out fractions
 
         residuals = self.split_fracs(residuals)
+
+        # split out streams
+
+        residuals = rearrange(residuals, '(b s) ... d -> b ... s d', s = streams)
 
         # norm
 
@@ -437,7 +454,10 @@ class ManifoldConstrainedHyperConnections(Module):
 
         branch_input = self.merge_fracs(branch_input)
 
-        residuals = rearrange(residuals, 'b ... s f d -> b ... s (f d)')
+        if self.channel_first:
+            branch_input = rearrange(branch_input, 'b ... d -> b d ...')
+
+        residuals = rearrange(residuals, 'b ... s f d -> (b s) ... (f d)')
 
         branch_input, residuals = tuple(t.to(dtype) for t in (branch_input, residuals))
 
@@ -455,6 +475,11 @@ class ManifoldConstrainedHyperConnections(Module):
     ):
         assert self.add_branch_out_to_residual
 
+        # handle channel first
+
+        if self.channel_first:
+            branch_output = rearrange(branch_output, 'b d ... -> b ... d')
+
         # maybe split fractions
 
         branch_output = self.split_fracs(branch_output)
@@ -465,11 +490,18 @@ class ManifoldConstrainedHyperConnections(Module):
 
         output = einsum(branch_output.float(), beta.float(), 'b ... f1 d, b ... s f1 f2 -> b ... s f2 d')
 
+        # merge streams back into batch
+
+        output = rearrange(output, 'b ... s d -> (b s) ... d')
+
         # merge merge back fractions
 
         output = self.merge_fracs(output)
 
         # channel first
+
+        if self.channel_first:
+            output = rearrange(output, 'b ... d -> b d ...')
 
         residuals = self.depth_residual_fn(output.to(dtype), residuals)
 
@@ -531,9 +563,11 @@ class StreamEmbed(Module):
         self,
         num_streams,
         dim,
+        channel_first = False,
         expand_to_streams = False
     ):
         super().__init__()
+        self.channel_first = channel_first
         self.num_streams = num_streams
 
         self.expand_to_streams = expand_to_streams
@@ -542,21 +576,51 @@ class StreamEmbed(Module):
     def forward(self, residuals):
 
         if self.expand_to_streams:
-            residuals = repeat(residuals, '... d -> ... s d', s = self.num_streams)
+            residuals = repeat(residuals, 'b ... -> (b s) ...', s = self.num_streams)
 
-        return residuals + self.stream_embed
+        if self.channel_first:
+            residuals = rearrange(residuals, '(b s) d ... -> b ... s d', s = self.num_streams)
+        else:
+            residuals = rearrange(residuals, '(b s) ... d -> b ... s d', s = self.num_streams)
+
+        residuals = residuals + self.stream_embed
+
+        if self.channel_first:
+            residuals = rearrange(residuals, 'b ... s d -> (b s) d ...', s = self.num_streams)
+        else:
+            residuals = rearrange(residuals, 'b ... s d -> (b s) ... d', s = self.num_streams)
+
+        return residuals
 
 # attention pool - taken from Enformer https://www.nature.com/articles/s41592-021-01252-x , in turn taken from somewhere else
 
 class AttentionPoolReduceStream(Module):
-    def __init__(self, dim):
+    def __init__(
+        self,
+        num_streams,
+        dim,
+        channel_first = False
+    ):
         super().__init__()
+        self.num_streams = num_streams
+        self.channel_first = channel_first
+
         self.to_attn_logits = nn.Linear(dim, dim, bias = False)
         self.to_attn_logits.weight.data.copy_(torch.eye(dim))
 
     def forward(self, residuals):
 
+        if self.channel_first:
+            residuals = rearrange(residuals, '(b s) d ... -> b ... s d', s = self.num_streams)
+        else:
+            residuals = rearrange(residuals, '(b s) ... d -> b ... s d', s = self.num_streams)
+
         attn_logits = self.to_attn_logits(residuals)
         attn = attn_logits.softmax(dim = -2)
 
-        return einsum(residuals, attn, '... s d, ... s d -> ... d')
+        residuals = reduce(residuals * attn, 'b ... s d -> b ... d', 'sum')
+
+        if self.channel_first:
+            residuals = rearrange(residuals, 'b ... d -> b d ...')
+
+        return residuals
